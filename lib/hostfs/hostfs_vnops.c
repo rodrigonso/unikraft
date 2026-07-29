@@ -45,6 +45,15 @@ static uint64_t hash_path(const char *s)
 	return h ? h : 1; /* ino 0 is reserved */
 }
 
+static mode_t hostfs_vnode_mode(mode_t mode)
+{
+	/* hostfs reopens path-based RPCs for guest descriptors. Keep the
+	 * internal vnode writable so create(0444) followed by write() retains
+	 * POSIX descriptor semantics; getattr still reports the host mode.
+	 */
+	return mode | S_IWUSR;
+}
+
 /* Join a parent path + "/" + name into child. Returns 0 on success. */
 static int join_path(const char *parent, const char *name,
 		     char *out, size_t cap)
@@ -222,7 +231,7 @@ static int hostfs_lookup(struct vnode *dvp, const char *name,
 
 	vp->v_data = np;
 	vp->v_type = st.is_dir ? VDIR : (st.is_symlink ? VLNK : VREG);
-	vp->v_mode = (mode_t)(st.mode & 07777);
+	vp->v_mode = hostfs_vnode_mode((mode_t)(st.mode & 07777));
 	vp->v_size = (off_t)st.size;
 
 	*vpp = vp;
@@ -333,7 +342,7 @@ static int hostfs_getattr(struct vnode *vp, struct vattr *attr)
 		| AT_NBLOCKS;
 	vp->v_size = attr->va_size;
 	vp->v_type = attr->va_type;
-	vp->v_mode = attr->va_mode;
+	vp->v_mode = hostfs_vnode_mode(attr->va_mode);
 	return 0;
 }
 
@@ -355,7 +364,7 @@ static int hostfs_setattr(struct vnode *vp, struct vattr *attr)
 				      (uint32_t)(attr->va_mode & 07777));
 		if (rc < 0)
 			return -rc;
-		vp->v_mode = attr->va_mode;
+		vp->v_mode = hostfs_vnode_mode(attr->va_mode);
 	}
 	if (attr->va_mask & (AT_ATIME | AT_MTIME)) {
 		struct hostfs_stat st = {0};
