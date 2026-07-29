@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include <uk/essentials.h>
 #include <uk/print.h>
@@ -81,7 +82,8 @@ static int hostfs_read(struct vnode *vp,
 		       struct uio *uio, int ioflag __unused)
 {
 	struct hostfs_node *np = vp->v_data;
-	static char rbuf[HOSTFS_CHUNK];
+	char *rbuf;
+	int ret = 0;
 
 	if (!np)
 		return EIO;
@@ -93,36 +95,45 @@ static int hostfs_read(struct vnode *vp,
 		return EINVAL;
 	if (uio->uio_resid == 0)
 		return 0;
+	rbuf = malloc(HOSTFS_CHUNK);
+	if (!rbuf)
+		return ENOMEM;
 
 	while (uio->uio_resid > 0) {
 		size_t want = (size_t)uio->uio_resid;
-		if (want > sizeof(rbuf))
-			want = sizeof(rbuf);
+		if (want > HOSTFS_CHUNK)
+			want = HOSTFS_CHUNK;
 
 		size_t got = 0;
 		int eof = 0;
 		int rc = hostfs_rpc_read(np->path,
 					 (uint64_t)uio->uio_offset,
 					 rbuf, want, &got, &eof);
-		if (rc < 0)
-			return -rc;
+		if (rc < 0) {
+			ret = -rc;
+			break;
+		}
 		if (got == 0)
 			break;
 
 		int rv = vfscore_uiomove(rbuf, (int)got, uio);
-		if (rv)
-			return rv;
+		if (rv) {
+			ret = rv;
+			break;
+		}
 
 		if (eof || got < want)
 			break;
 	}
-	return 0;
+	free(rbuf);
+	return ret;
 }
 
 static int hostfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 {
 	struct hostfs_node *np = vp->v_data;
-	static char wbuf[HOSTFS_CHUNK];
+	char *wbuf;
+	int ret = 0;
 
 	if (!np)
 		return EIO;
@@ -137,28 +148,36 @@ static int hostfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 		return EFBIG;
 	if (uio->uio_resid == 0)
 		return 0;
+	wbuf = malloc(HOSTFS_CHUNK);
+	if (!wbuf)
+		return ENOMEM;
 
 	while (uio->uio_resid > 0) {
 		size_t want = (size_t)uio->uio_resid;
-		if (want > sizeof(wbuf))
-			want = sizeof(wbuf);
+		if (want > HOSTFS_CHUNK)
+			want = HOSTFS_CHUNK;
 
 		off_t this_off = uio->uio_offset;
 		int rv = vfscore_uiomove(wbuf, (int)want, uio);
-		if (rv)
-			return rv;
+		if (rv) {
+			ret = rv;
+			break;
+		}
 
 		int rc = hostfs_rpc_write(np->path, (uint64_t)this_off,
 					  wbuf, want,
 					  (ioflag & IO_APPEND) ? 1 : 0);
-		if (rc < 0)
-			return -rc;
+		if (rc < 0) {
+			ret = -rc;
+			break;
+		}
 
 		/* Grow v_size if we wrote past the old end. */
 		if ((uint64_t)this_off + want > (uint64_t)vp->v_size)
 			vp->v_size = this_off + want;
 	}
-	return 0;
+	free(wbuf);
+	return ret;
 }
 
 static int hostfs_lookup(struct vnode *dvp, const char *name,
@@ -202,8 +221,8 @@ static int hostfs_lookup(struct vnode *dvp, const char *name,
 	strlcpy(np->path, child, sizeof(np->path));
 
 	vp->v_data = np;
-	vp->v_type = st.is_dir ? VDIR : VREG;
-	vp->v_mode = 0777;
+	vp->v_type = st.is_dir ? VDIR : (st.is_symlink ? VLNK : VREG);
+	vp->v_mode = (mode_t)(st.mode & 07777);
 	vp->v_size = (off_t)st.size;
 
 	*vpp = vp;
@@ -222,8 +241,7 @@ static int hostfs_create(struct vnode *dvp, const char *name, mode_t mode)
 	if (rc < 0)
 		return -rc;
 
-	/* Create empty file with a zero-byte write. */
-	rc = hostfs_rpc_write(child, 0, "", 0, 0);
+	rc = hostfs_rpc_create(child, (uint32_t)(mode & 07777));
 	if (rc < 0)
 		return -rc;
 	return 0;
@@ -244,7 +262,7 @@ static int hostfs_mkdir(struct vnode *dvp, const char *name, mode_t mode __unuse
 	int rc = join_path(dnp->path, name, child, sizeof(child));
 	if (rc < 0)
 		return -rc;
-	rc = hostfs_rpc_mkdir(child);
+	rc = hostfs_rpc_mkdir(child, (uint32_t)(mode & 07777));
 	return rc < 0 ? -rc : 0;
 }
 
@@ -262,6 +280,7 @@ static int hostfs_readdir(struct vnode *vp, struct vfscore_file *fp,
 	struct hostfs_node *np = vp->v_data;
 	char name[NAME_MAX + 1];
 	int is_dir = 0;
+	int is_symlink = 0;
 
 	if (!np)
 		return EIO;
@@ -274,10 +293,11 @@ static int hostfs_readdir(struct vnode *vp, struct vfscore_file *fp,
 	} else {
 		size_t idx = (size_t)(fp->f_offset - 2);
 		int rc = hostfs_rpc_readdir(np->path, idx,
-					    name, sizeof(name), &is_dir);
+					    name, sizeof(name), &is_dir,
+					    &is_symlink);
 		if (rc < 0)
 			return -rc;
-		dir->d_type = is_dir ? DT_DIR : DT_REG;
+		dir->d_type = is_dir ? DT_DIR : (is_symlink ? DT_LNK : DT_REG);
 		strlcpy(dir->d_name, name, sizeof(dir->d_name));
 	}
 	dir->d_fileno = (ino_t)fp->f_offset;
@@ -297,15 +317,85 @@ static int hostfs_getattr(struct vnode *vp, struct vattr *attr)
 
 	attr->va_nodeid = vp->v_ino;
 	attr->va_size = (off_t)st.size;
-	attr->va_type = st.is_dir ? VDIR : VREG;
-	attr->va_mode = 0777;
+	attr->va_type = st.is_dir ? VDIR : (st.is_symlink ? VLNK : VREG);
+	attr->va_mode = (mode_t)(st.mode & 07777);
+	attr->va_uid = (uid_t)st.uid;
+	attr->va_gid = (gid_t)st.gid;
+	attr->va_nlink = (nlink_t)st.nlink;
+	attr->va_atime.tv_sec = (time_t)(st.atime_ns / 1000000000ULL);
+	attr->va_atime.tv_nsec = (long)(st.atime_ns % 1000000000ULL);
+	attr->va_mtime.tv_sec = (time_t)(st.mtime_ns / 1000000000ULL);
+	attr->va_mtime.tv_nsec = (long)(st.mtime_ns % 1000000000ULL);
+	attr->va_ctime = attr->va_mtime;
+	attr->va_nblocks = (st.size + 511) / 512;
+	attr->va_mask = AT_TYPE | AT_MODE | AT_UID | AT_GID | AT_NODEID
+		| AT_NLINK | AT_SIZE | AT_ATIME | AT_MTIME | AT_CTIME
+		| AT_NBLOCKS;
 	vp->v_size = attr->va_size;
 	vp->v_type = attr->va_type;
+	vp->v_mode = attr->va_mode;
 	return 0;
 }
 
-static int hostfs_setattr(struct vnode *vp __unused, struct vattr *attr __unused)
+static int hostfs_setattr(struct vnode *vp, struct vattr *attr)
 {
+	struct hostfs_node *np = vp->v_data;
+	int rc;
+
+	if (!np)
+		return EIO;
+	if (attr->va_mask & AT_SIZE) {
+		rc = hostfs_rpc_truncate(np->path, (uint64_t)attr->va_size);
+		if (rc < 0)
+			return -rc;
+		vp->v_size = attr->va_size;
+	}
+	if (attr->va_mask & AT_MODE) {
+		rc = hostfs_rpc_chmod(np->path,
+				      (uint32_t)(attr->va_mode & 07777));
+		if (rc < 0)
+			return -rc;
+		vp->v_mode = attr->va_mode;
+	}
+	if (attr->va_mask & (AT_ATIME | AT_MTIME)) {
+		struct hostfs_stat st = {0};
+		struct timespec now;
+		uint64_t atime_ns;
+		uint64_t mtime_ns;
+
+		rc = hostfs_rpc_stat(np->path, &st);
+		if (rc < 0)
+			return -rc;
+		if (clock_gettime(CLOCK_REALTIME, &now) != 0)
+			return errno;
+		atime_ns = st.atime_ns;
+		mtime_ns = st.mtime_ns;
+		if (attr->va_mask & AT_ATIME) {
+			struct timespec at = attr->va_atime;
+			if (at.tv_nsec == UTIME_NOW)
+				at = now;
+			if (at.tv_sec < 0 || at.tv_nsec < 0
+			    || at.tv_nsec >= 1000000000L)
+				return EINVAL;
+			atime_ns = (uint64_t)at.tv_sec * 1000000000ULL
+				+ (uint64_t)at.tv_nsec;
+		}
+		if (attr->va_mask & AT_MTIME) {
+			struct timespec mt = attr->va_mtime;
+			if (mt.tv_nsec == UTIME_NOW)
+				mt = now;
+			if (mt.tv_sec < 0 || mt.tv_nsec < 0
+			    || mt.tv_nsec >= 1000000000L)
+				return EINVAL;
+			mtime_ns = (uint64_t)mt.tv_sec * 1000000000ULL
+				+ (uint64_t)mt.tv_nsec;
+		}
+		rc = hostfs_rpc_set_times(np->path, atime_ns, mtime_ns);
+		if (rc < 0)
+			return -rc;
+	}
+	if (attr->va_mask & (AT_UID | AT_GID))
+		return EOPNOTSUPP;
 	return 0;
 }
 
@@ -321,6 +411,97 @@ static int hostfs_truncate(struct vnode *vp, off_t length)
 	return 0;
 }
 
+static int hostfs_fsync(struct vnode *vp,
+			struct vfscore_file *fp __unused)
+{
+	struct hostfs_node *np = vp->v_data;
+	if (!np)
+		return EIO;
+	int rc = hostfs_rpc_sync(np->path);
+	return rc < 0 ? -rc : 0;
+}
+
+static int hostfs_rename(struct vnode *dvp1, struct vnode *vp1 __unused,
+			 const char *name1, struct vnode *dvp2,
+			 struct vnode *vp2 __unused, const char *name2)
+{
+	struct hostfs_node *dnp1 = dvp1->v_data;
+	struct hostfs_node *dnp2 = dvp2->v_data;
+	char from[HOSTFS_MAX_PATH];
+	char to[HOSTFS_MAX_PATH];
+	int rc;
+
+	if (dvp1->v_mount != dvp2->v_mount)
+		return EXDEV;
+	if (!dnp1 || !dnp2)
+		return EIO;
+	rc = join_path(dnp1->path, name1, from, sizeof(from));
+	if (rc < 0)
+		return -rc;
+	rc = join_path(dnp2->path, name2, to, sizeof(to));
+	if (rc < 0)
+		return -rc;
+	rc = hostfs_rpc_rename(from, to);
+	return rc < 0 ? -rc : 0;
+}
+
+static int hostfs_link(struct vnode *dvp, struct vnode *svp,
+		       const char *name)
+{
+	struct hostfs_node *dnp = dvp->v_data;
+	struct hostfs_node *snp = svp->v_data;
+	char to[HOSTFS_MAX_PATH];
+	int rc;
+
+	if (dvp->v_mount != svp->v_mount)
+		return EXDEV;
+	if (!dnp || !snp)
+		return EIO;
+	rc = join_path(dnp->path, name, to, sizeof(to));
+	if (rc < 0)
+		return -rc;
+	rc = hostfs_rpc_link(snp->path, to);
+	return rc < 0 ? -rc : 0;
+}
+
+static int hostfs_readlink(struct vnode *vp, struct uio *uio)
+{
+	struct hostfs_node *np = vp->v_data;
+	char target[HOSTFS_MAX_PATH];
+	size_t len;
+	int rc;
+
+	if (!np)
+		return EIO;
+	if (vp->v_type != VLNK)
+		return EINVAL;
+	if (uio->uio_offset != 0)
+		return EINVAL;
+	rc = hostfs_rpc_readlink(np->path, target, sizeof(target));
+	if (rc < 0)
+		return -rc;
+	len = strlen(target);
+	if (len > (size_t)uio->uio_resid)
+		len = (size_t)uio->uio_resid;
+	return vfscore_uiomove(target, (int)len, uio);
+}
+
+static int hostfs_symlink(struct vnode *dvp, const char *target,
+			  const char *name)
+{
+	struct hostfs_node *dnp = dvp->v_data;
+	char path[HOSTFS_MAX_PATH];
+	int rc;
+
+	if (!dnp)
+		return EIO;
+	rc = join_path(dnp->path, name, path, sizeof(path));
+	if (rc < 0)
+		return -rc;
+	rc = hostfs_rpc_symlink(target, path);
+	return rc < 0 ? -rc : 0;
+}
+
 static int hostfs_inactive(struct vnode *vp)
 {
 	if (vp && vp->v_data) {
@@ -332,12 +513,7 @@ static int hostfs_inactive(struct vnode *vp)
 
 #define hostfs_seek     ((vnop_seek_t)vfscore_vop_nullop)
 #define hostfs_ioctl    ((vnop_ioctl_t)vfscore_vop_einval)
-#define hostfs_fsync    ((vnop_fsync_t)vfscore_vop_nullop)
-#define hostfs_rename   ((vnop_rename_t)vfscore_vop_einval)
-#define hostfs_link     ((vnop_link_t)vfscore_vop_eperm)
 #define hostfs_fallocate ((vnop_fallocate_t)vfscore_vop_einval)
-#define hostfs_readlink ((vnop_readlink_t)vfscore_vop_einval)
-#define hostfs_symlink  ((vnop_symlink_t)vfscore_vop_eperm)
 #define hostfs_poll     ((vnop_poll_t)vfscore_vop_einval)
 
 struct vnops hostfs_vnops = {

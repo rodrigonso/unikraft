@@ -35,6 +35,13 @@ struct hostfs_stat {
 	uint64_t size;
 	int is_dir;
 	int is_file;
+	int is_symlink;
+	uint32_t mode;
+	uint32_t uid;
+	uint32_t gid;
+	uint64_t nlink;
+	uint64_t mtime_ns;
+	uint64_t atime_ns;
 };
 
 /* Result codes: 0 on success, -errno on failure. Errors map to
@@ -45,16 +52,26 @@ int hostfs_rpc_read(const char *path, uint64_t offset,
 		    void *buf, size_t cap, size_t *out_len, int *eof);
 int hostfs_rpc_write(const char *path, uint64_t offset,
 		     const void *buf, size_t len, int append);
-int hostfs_rpc_mkdir(const char *path);
+int hostfs_rpc_create(const char *path, uint32_t mode);
+int hostfs_rpc_mkdir(const char *path, uint32_t mode);
 int hostfs_rpc_unlink(const char *path);
 int hostfs_rpc_truncate(const char *path, uint64_t length);
+int hostfs_rpc_rename(const char *from, const char *to);
+int hostfs_rpc_link(const char *from, const char *to);
+int hostfs_rpc_symlink(const char *target, const char *path);
+int hostfs_rpc_readlink(const char *path, char *target, size_t target_cap);
+int hostfs_rpc_sync(const char *path);
+int hostfs_rpc_chmod(const char *path, uint32_t mode);
+int hostfs_rpc_set_times(const char *path, uint64_t atime_ns,
+			 uint64_t mtime_ns);
 
 /* Streamed readdir: caller passes an index; on success `name` is
  * filled with the N-th entry's name (null-terminated) and `is_dir`
  * tells the entry type. ENOENT if index is past the end.
  */
 int hostfs_rpc_readdir(const char *path, size_t index,
-		       char *name, size_t name_cap, int *is_dir);
+		       char *name, size_t name_cap, int *is_dir,
+		       int *is_symlink);
 
 /*
  * Base64 codec (RFC 4648 standard alphabet, no line breaks).

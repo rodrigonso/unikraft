@@ -4,6 +4,7 @@ config LIBHOSTFS
 	depends on LIBVFSCORE
 	depends on PLAT_HYPERLIGHT
 	select HYPERLIGHT_HCALL
+	select LIBUKLOCK_MUTEX
 	help
 	  Mounts a VFS that forwards POSIX file operations to the
 	  Hyperlight host via the __dispatch interface. Every operation

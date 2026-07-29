@@ -5,8 +5,8 @@
  * JSON request builders + response parsers for hostfs. The wire is the
  * same {"name": "…", "args": {…}} __dispatch shape the /dev/hcall device
  * uses; we just talk to the Rust-side FsSandbox tools (fs_read_bytes,
- * fs_write_bytes, fs_stat, fs_list, fs_mkdir, fs_unlink, fs_truncate)
- * directly rather than going through /dev/hcall.
+ * fs_write_bytes and the other fs_* handlers directly rather than going
+ * through /dev/hcall.
  */
 
 #include <errno.h>
@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include <uk/arch/types.h>
+#include <uk/mutex.h>
 #include <uk/print.h>
 
 #include <hyperlight-x86/hcall.h>
@@ -25,10 +26,17 @@
 /* Maximum single RPC payload (matches HCALL_MAX_PAYLOAD in plat/hyperlight). */
 #define HOSTFS_RPC_MAX 65536
 
-/* Static per-call buffers. hostfs is not thread-safe; callers serialise
- * via vfscore's locking. */
+/* The Hyperlight dispatch channel and these buffers are single-lane. */
 static char rpc_req_buf[HOSTFS_RPC_MAX];
 static char rpc_resp_buf[HOSTFS_RPC_MAX];
+static struct uk_mutex rpc_lock = UK_MUTEX_INITIALIZER(rpc_lock);
+
+#define RPC_LOCK() uk_mutex_lock(&rpc_lock)
+#define RPC_RETURN(value) do {			\
+	int _rpc_ret = (value);			\
+	uk_mutex_unlock(&rpc_lock);		\
+	return _rpc_ret;				\
+} while (0)
 
 /* -------- tiny JSON helpers -------- */
 
@@ -115,6 +123,14 @@ static int json_errno(const char *json)
 		return -ENOTDIR;
 	if (strstr(p, "not empty"))
 		return -ENOTEMPTY;
+	if (strstr(p, "cross mount") || strstr(p, "cross-device"))
+		return -EXDEV;
+	if (strstr(p, "Invalid argument"))
+		return -EINVAL;
+	if (strstr(p, "read-only"))
+		return -EROFS;
+	if (strstr(p, "not supported"))
+		return -EOPNOTSUPP;
 	return -EIO;
 }
 
@@ -223,20 +239,38 @@ int hostfs_rpc_stat(const char *path, struct hostfs_stat *out)
 	char pbuf[HOSTFS_MAX_PATH + 32];
 	if (json_escape(path, pbuf, sizeof(pbuf)) < 0)
 		return -ENAMETOOLONG;
+	RPC_LOCK();
 	int n = build_req(
 		"{\"name\":\"fs_stat\",\"args\":{\"path\":%s}}", pbuf);
-	if (n < 0) return n;
+	if (n < 0)
+		RPC_RETURN(n);
 	int rc = rpc_exchange(n, NULL);
-	if (rc < 0) return rc;
-	long long sz = 0;
+	if (rc < 0)
+		RPC_RETURN(rc);
+	long long sz = 0, mode = 0777, uid = 0, gid = 0, nlink = 1;
+	long long mtime_ns = 0, atime_ns = 0;
 	if (json_get_int(rpc_resp_buf, "size", &sz) < 0)
-		return -EIO;
+		RPC_RETURN(-EIO);
 	int id = json_get_bool(rpc_resp_buf, "is_dir");
 	int isf = json_get_bool(rpc_resp_buf, "is_file");
+	int isl = json_get_bool(rpc_resp_buf, "is_symlink");
+	(void)json_get_int(rpc_resp_buf, "mode", &mode);
+	(void)json_get_int(rpc_resp_buf, "uid", &uid);
+	(void)json_get_int(rpc_resp_buf, "gid", &gid);
+	(void)json_get_int(rpc_resp_buf, "nlink", &nlink);
+	(void)json_get_int(rpc_resp_buf, "mtime_ns", &mtime_ns);
+	(void)json_get_int(rpc_resp_buf, "atime_ns", &atime_ns);
 	out->size = (uint64_t)sz;
 	out->is_dir = (id == 1);
 	out->is_file = (isf == 1);
-	return 0;
+	out->is_symlink = (isl == 1);
+	out->mode = (uint32_t)mode;
+	out->uid = (uint32_t)uid;
+	out->gid = (uint32_t)gid;
+	out->nlink = (uint64_t)nlink;
+	out->mtime_ns = (uint64_t)mtime_ns;
+	out->atime_ns = (uint64_t)atime_ns;
+	RPC_RETURN(0);
 }
 
 int hostfs_rpc_read(const char *path, uint64_t offset,
@@ -246,27 +280,33 @@ int hostfs_rpc_read(const char *path, uint64_t offset,
 	if (json_escape(path, pbuf, sizeof(pbuf)) < 0)
 		return -ENAMETOOLONG;
 	size_t chunk = cap < HOSTFS_CHUNK ? cap : HOSTFS_CHUNK;
+	RPC_LOCK();
 	int n = build_req(
 		"{\"name\":\"fs_read_bytes\",\"args\":"
 		"{\"path\":%s,\"offset\":%llu,\"len\":%zu}}",
 		pbuf, (unsigned long long)offset, chunk);
-	if (n < 0) return n;
+	if (n < 0)
+		RPC_RETURN(n);
 	int rc = rpc_exchange(n, NULL);
-	if (rc < 0) return rc;
+	if (rc < 0)
+		RPC_RETURN(rc);
 	/* Extract base64 data. The "data" string lives in the response
 	 * buffer; we need its start and length, then decode in place into
 	 * the caller's buf.
 	 */
 	const char *p = strstr(rpc_resp_buf, "\"data\":\"");
-	if (!p) return -EIO;
+	if (!p)
+		RPC_RETURN(-EIO);
 	p += 8;
 	const char *end = strchr(p, '"');
-	if (!end) return -EIO;
+	if (!end)
+		RPC_RETURN(-EIO);
 	long decoded = hostfs_b64_decode(p, (size_t)(end - p), buf, cap);
-	if (decoded < 0) return -EIO;
+	if (decoded < 0)
+		RPC_RETURN(-EIO);
 	if (out_len) *out_len = (size_t)decoded;
 	if (eof) *eof = json_get_bool(rpc_resp_buf, "eof") == 1;
-	return 0;
+	RPC_RETURN(0);
 }
 
 int hostfs_rpc_write(const char *path, uint64_t offset,
@@ -277,6 +317,7 @@ int hostfs_rpc_write(const char *path, uint64_t offset,
 		return -ENAMETOOLONG;
 	if (len > HOSTFS_CHUNK)
 		return -E2BIG;
+	RPC_LOCK();
 
 	/* Build header, then base64-encode payload directly into the
 	 * request buffer, then close the JSON.
@@ -293,28 +334,45 @@ int hostfs_rpc_write(const char *path, uint64_t offset,
 			pbuf, (unsigned long long)offset);
 	}
 	if (n < 0 || (size_t)n >= sizeof(rpc_req_buf))
-		return -ENAMETOOLONG;
+		RPC_RETURN(-ENAMETOOLONG);
 
 	size_t enc_len = hostfs_b64_encoded_len(len);
 	if ((size_t)n + enc_len + 4 >= sizeof(rpc_req_buf))
-		return -E2BIG;
+		RPC_RETURN(-E2BIG);
 	enc_len = hostfs_b64_encode(buf, len, rpc_req_buf + n);
 	n += (int)enc_len;
 	memcpy(rpc_req_buf + n, "\"}}", 3);
 	n += 3;
 
-	return rpc_exchange((size_t)n, NULL);
+	RPC_RETURN(rpc_exchange((size_t)n, NULL));
 }
 
-int hostfs_rpc_mkdir(const char *path)
+int hostfs_rpc_create(const char *path, uint32_t mode)
 {
 	char pbuf[HOSTFS_MAX_PATH + 32];
 	if (json_escape(path, pbuf, sizeof(pbuf)) < 0)
 		return -ENAMETOOLONG;
+	RPC_LOCK();
 	int n = build_req(
-		"{\"name\":\"fs_mkdir\",\"args\":{\"path\":%s}}", pbuf);
-	if (n < 0) return n;
-	return rpc_exchange(n, NULL);
+		"{\"name\":\"fs_create\",\"args\":{\"path\":%s,\"mode\":%u}}",
+		pbuf, mode);
+	if (n < 0)
+		RPC_RETURN(n);
+	RPC_RETURN(rpc_exchange(n, NULL));
+}
+
+int hostfs_rpc_mkdir(const char *path, uint32_t mode)
+{
+	char pbuf[HOSTFS_MAX_PATH + 32];
+	if (json_escape(path, pbuf, sizeof(pbuf)) < 0)
+		return -ENAMETOOLONG;
+	RPC_LOCK();
+	int n = build_req(
+		"{\"name\":\"fs_mkdir\",\"args\":{\"path\":%s,\"mode\":%u}}",
+		pbuf, mode);
+	if (n < 0)
+		RPC_RETURN(n);
+	RPC_RETURN(rpc_exchange(n, NULL));
 }
 
 int hostfs_rpc_unlink(const char *path)
@@ -322,10 +380,12 @@ int hostfs_rpc_unlink(const char *path)
 	char pbuf[HOSTFS_MAX_PATH + 32];
 	if (json_escape(path, pbuf, sizeof(pbuf)) < 0)
 		return -ENAMETOOLONG;
+	RPC_LOCK();
 	int n = build_req(
 		"{\"name\":\"fs_unlink\",\"args\":{\"path\":%s}}", pbuf);
-	if (n < 0) return n;
-	return rpc_exchange(n, NULL);
+	if (n < 0)
+		RPC_RETURN(n);
+	RPC_RETURN(rpc_exchange(n, NULL));
 }
 
 int hostfs_rpc_truncate(const char *path, uint64_t length)
@@ -333,25 +393,143 @@ int hostfs_rpc_truncate(const char *path, uint64_t length)
 	char pbuf[HOSTFS_MAX_PATH + 32];
 	if (json_escape(path, pbuf, sizeof(pbuf)) < 0)
 		return -ENAMETOOLONG;
+	RPC_LOCK();
 	int n = build_req(
 		"{\"name\":\"fs_truncate\",\"args\":"
 		"{\"path\":%s,\"length\":%llu}}",
 		pbuf, (unsigned long long)length);
-	if (n < 0) return n;
-	return rpc_exchange(n, NULL);
+	if (n < 0)
+		RPC_RETURN(n);
+	RPC_RETURN(rpc_exchange(n, NULL));
+}
+
+int hostfs_rpc_rename(const char *from, const char *to)
+{
+	char from_buf[HOSTFS_MAX_PATH + 32];
+	char to_buf[HOSTFS_MAX_PATH + 32];
+	if (json_escape(from, from_buf, sizeof(from_buf)) < 0
+	    || json_escape(to, to_buf, sizeof(to_buf)) < 0)
+		return -ENAMETOOLONG;
+	RPC_LOCK();
+	int n = build_req(
+		"{\"name\":\"fs_rename\",\"args\":{\"from\":%s,\"to\":%s}}",
+		from_buf, to_buf);
+	if (n < 0)
+		RPC_RETURN(n);
+	RPC_RETURN(rpc_exchange(n, NULL));
+}
+
+int hostfs_rpc_link(const char *from, const char *to)
+{
+	char from_buf[HOSTFS_MAX_PATH + 32];
+	char to_buf[HOSTFS_MAX_PATH + 32];
+	if (json_escape(from, from_buf, sizeof(from_buf)) < 0
+	    || json_escape(to, to_buf, sizeof(to_buf)) < 0)
+		return -ENAMETOOLONG;
+	RPC_LOCK();
+	int n = build_req(
+		"{\"name\":\"fs_link\",\"args\":{\"from\":%s,\"to\":%s}}",
+		from_buf, to_buf);
+	if (n < 0)
+		RPC_RETURN(n);
+	RPC_RETURN(rpc_exchange(n, NULL));
+}
+
+int hostfs_rpc_symlink(const char *target, const char *path)
+{
+	char target_buf[HOSTFS_MAX_PATH + 32];
+	char path_buf[HOSTFS_MAX_PATH + 32];
+	if (json_escape(target, target_buf, sizeof(target_buf)) < 0
+	    || json_escape(path, path_buf, sizeof(path_buf)) < 0)
+		return -ENAMETOOLONG;
+	RPC_LOCK();
+	int n = build_req(
+		"{\"name\":\"fs_symlink\",\"args\":"
+		"{\"target\":%s,\"path\":%s}}",
+		target_buf, path_buf);
+	if (n < 0)
+		RPC_RETURN(n);
+	RPC_RETURN(rpc_exchange(n, NULL));
+}
+
+int hostfs_rpc_readlink(const char *path, char *target, size_t target_cap)
+{
+	char path_buf[HOSTFS_MAX_PATH + 32];
+	if (json_escape(path, path_buf, sizeof(path_buf)) < 0)
+		return -ENAMETOOLONG;
+	RPC_LOCK();
+	int n = build_req(
+		"{\"name\":\"fs_readlink\",\"args\":{\"path\":%s}}",
+		path_buf);
+	if (n < 0)
+		RPC_RETURN(n);
+	int rc = rpc_exchange(n, NULL);
+	if (rc < 0)
+		RPC_RETURN(rc);
+	if (json_get_string(rpc_resp_buf, "target", target, target_cap) < 0)
+		RPC_RETURN(-ENAMETOOLONG);
+	RPC_RETURN(0);
+}
+
+int hostfs_rpc_sync(const char *path)
+{
+	char path_buf[HOSTFS_MAX_PATH + 32];
+	if (json_escape(path, path_buf, sizeof(path_buf)) < 0)
+		return -ENAMETOOLONG;
+	RPC_LOCK();
+	int n = build_req(
+		"{\"name\":\"fs_sync\",\"args\":{\"path\":%s}}", path_buf);
+	if (n < 0)
+		RPC_RETURN(n);
+	RPC_RETURN(rpc_exchange(n, NULL));
+}
+
+int hostfs_rpc_chmod(const char *path, uint32_t mode)
+{
+	char path_buf[HOSTFS_MAX_PATH + 32];
+	if (json_escape(path, path_buf, sizeof(path_buf)) < 0)
+		return -ENAMETOOLONG;
+	RPC_LOCK();
+	int n = build_req(
+		"{\"name\":\"fs_chmod\",\"args\":{\"path\":%s,\"mode\":%u}}",
+		path_buf, mode);
+	if (n < 0)
+		RPC_RETURN(n);
+	RPC_RETURN(rpc_exchange(n, NULL));
+}
+
+int hostfs_rpc_set_times(const char *path, uint64_t atime_ns,
+			 uint64_t mtime_ns)
+{
+	char path_buf[HOSTFS_MAX_PATH + 32];
+	if (json_escape(path, path_buf, sizeof(path_buf)) < 0)
+		return -ENAMETOOLONG;
+	RPC_LOCK();
+	int n = build_req(
+		"{\"name\":\"fs_set_times\",\"args\":"
+		"{\"path\":%s,\"atime_ns\":%llu,\"mtime_ns\":%llu}}",
+		path_buf, (unsigned long long)atime_ns,
+		(unsigned long long)mtime_ns);
+	if (n < 0)
+		RPC_RETURN(n);
+	RPC_RETURN(rpc_exchange(n, NULL));
 }
 
 int hostfs_rpc_readdir(const char *path, size_t index,
-		       char *name, size_t name_cap, int *is_dir_out)
+		       char *name, size_t name_cap, int *is_dir_out,
+		       int *is_symlink_out)
 {
 	char pbuf[HOSTFS_MAX_PATH + 32];
 	if (json_escape(path, pbuf, sizeof(pbuf)) < 0)
 		return -ENAMETOOLONG;
+	RPC_LOCK();
 	int n = build_req(
 		"{\"name\":\"fs_list\",\"args\":{\"path\":%s}}", pbuf);
-	if (n < 0) return n;
+	if (n < 0)
+		RPC_RETURN(n);
 	int rc = rpc_exchange(n, NULL);
-	if (rc < 0) return rc;
+	if (rc < 0)
+		RPC_RETURN(rc);
 
 	/* Walk "name":"..." occurrences; the N-th is the result. */
 	const char *p = rpc_resp_buf;
@@ -369,7 +547,7 @@ int hostfs_rpc_readdir(const char *path, size_t index,
 					c = *p++;
 				}
 				if (o + 1 >= name_cap)
-					return -ENAMETOOLONG;
+					RPC_RETURN(-ENAMETOOLONG);
 				name[o++] = c;
 			}
 			name[o] = '\0';
@@ -378,15 +556,23 @@ int hostfs_rpc_readdir(const char *path, size_t index,
 			 */
 			const char *dir_marker = strstr(p, "\"is_dir\":");
 			*is_dir_out = 0;
+			*is_symlink_out = 0;
 			if (dir_marker) {
 				const char *v = dir_marker + 9;
 				while (*v == ' ') v++;
 				if (!strncmp(v, "true", 4))
 					*is_dir_out = 1;
 			}
-			return 0;
+			const char *link_marker = strstr(p, "\"is_symlink\":");
+			if (link_marker) {
+				const char *v = link_marker + 13;
+				while (*v == ' ') v++;
+				if (!strncmp(v, "true", 4))
+					*is_symlink_out = 1;
+			}
+			RPC_RETURN(0);
 		}
 		seen++;
 	}
-	return -ENOENT;
+	RPC_RETURN(-ENOENT);
 }

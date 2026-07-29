@@ -76,6 +76,7 @@ hostfs_mount(struct mount *mp, const char *dev,
 	}
 	mp->m_root->d_vnode->v_data = np;
 	mp->m_root->d_vnode->v_type = VDIR;
+	mp->m_root->d_vnode->v_mode = 0777;
 	return 0;
 }
 

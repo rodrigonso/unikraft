@@ -22,7 +22,7 @@ CONFIG_LIBHOSTFS_MOUNTPOINT="/host" # default mount point
 ```
 
 Requires `PLAT_HYPERLIGHT` and `LIBVFSCORE`; auto-selects
-`HYPERLIGHT_HCALL`.
+`HYPERLIGHT_HCALL` and mutex support.
 
 ## Architecture
 
@@ -62,33 +62,33 @@ call per `write()` / `read()`.
 | write       | `fs_write_bytes` (chunked, honours `IO_APPEND`) |
 | seek        | no-op (offset lives in the file struct) |
 | lookup      | `fs_stat`   |
-| create      | zero-byte `fs_write_bytes` |
+| create      | atomic `fs_create` with mode |
 | remove      | `fs_unlink` |
 | mkdir       | `fs_mkdir`  |
 | rmdir       | `fs_unlink` |
 | readdir     | `fs_list`   |
 | getattr     | `fs_stat`   |
-| setattr     | no-op       |
+| setattr     | mode, size, atime, and mtime |
 | truncate    | `fs_truncate` |
+| fsync       | `fs_sync` |
+| rename      | `fs_rename` |
+| link        | `fs_link` |
+| symlink     | `fs_symlink` |
+| readlink    | `fs_readlink` |
 | inactive    | frees the `hostfs_node` |
-| ioctl / fsync / link / rename / symlink / readlink / fallocate / poll | `ENOTSUP` / no-op |
+| ioctl / fallocate / poll | `ENOTSUP` |
 
 ## Known limitations
 
-- **`opendir` crashes the guest.** `open("/host", O_RDONLY)` and
-  `stat("/host", …)` both succeed on their own, but `opendir` —
-  which opens the directory, calls `fstat`, and wraps the fd in a
-  `DIR` struct — triggers a kernel fault somewhere between the `open`
-  and the `close` that vfscore issues. Reproduces on the hostfs root
-  only; plain file open/read/write/stat are unaffected. Needs more
-  investigation (possibly the libc `DIR` allocation or an
-  interaction with `sys_getdents64`).
 - **Cross-mount path walks are fragile.** Lookups that cross from
   hostfs into the guest ramfs (e.g. `/host/../etc/passwd`) can crash
   during path traversal. Sandbox enforcement for in-mount paths still
   works — `fs_stat("../..")` and similar get rejected host-side.
-- **Single-threaded.** `hostfs_rpc_*` share static request/response
-  buffers. Add per-thread buffers (or a mutex) before running the
-  filesystem concurrently.
-- **No timestamps or ownership.** `va_mtime` / `va_uid` / `va_gid` are
-  all zero; the host handlers don't report them yet.
+- **Serialized transport.** RPC request/response buffers are protected
+  by a mutex, so concurrent callers are correct but all filesystem
+  operations still serialize through one JSON/base64 VM-exit channel.
+- **Ownership changes are unsupported.** `stat` reports host uid/gid,
+  but `chown` returns `EOPNOTSUPP`.
+- **Direct host dereference is confined.** POSIX symlink targets are
+  stored verbatim so repository checkouts preserve them. Direct fs_*
+  requests that follow a symlink outside the preopen are still rejected.
