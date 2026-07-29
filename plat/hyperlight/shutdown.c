@@ -8,11 +8,13 @@
 #include <uk/boot.h>
 #include <uk/print.h>
 #include <uk/plat/common/bootinfo.h>
+#include <stdio.h>
 
 #include <hyperlight-x86/outb.h>
 #include <hyperlight-x86/dispatch.h>
 
 #ifdef CONFIG_HYPERLIGHT_HCALL
+#include <hyperlight-x86/hcall.h>
 #include <uk/lcpu.h>
 #include <uk/plat/time.h>
 #include <uk/plat/common/_time.h>
@@ -23,6 +25,40 @@
  * bypassing the dispatch stub's output buffer push.
  */
 extern void hyperlight_dispatch_push_void_result(void);
+
+#ifdef CONFIG_HYPERLIGHT_HCALL
+static void hyperlight_report_exit(struct uk_term_ctx *ctx)
+{
+	char request[64];
+	__u8 response[64];
+	__sz response_len;
+	int request_len;
+	int rc;
+
+	request_len = snprintf(request, sizeof(request),
+			       "{\"name\":\"__hl_exit\",\"args\":{\"code\":%d}}",
+			       ctx->exit_code);
+	if (unlikely(request_len < 0 ||
+		     (__sz)request_len >= sizeof(request))) {
+		uk_pr_warn("Unable to encode Hyperlight exit status %d\n",
+			   ctx->exit_code);
+		return;
+	}
+
+	rc = hyperlight_hcall((const __u8 *)request, (__sz)request_len,
+			      response, sizeof(response), &response_len);
+	if (unlikely(rc))
+		uk_pr_warn("Unable to report Hyperlight exit status %d: %d\n",
+			   ctx->exit_code, rc);
+}
+
+/*
+ * Termination callbacks run in reverse initialization order. Register at the
+ * earliest late-init priority so POSIX process teardown resolves the final
+ * application status before it is sent to the host.
+ */
+uk_late_initcall_prio(0, hyperlight_report_exit, UK_PRIO_EARLIEST);
+#endif
 
 static int hyperlight_halt(void)
 {
