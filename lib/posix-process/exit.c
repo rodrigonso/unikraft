@@ -34,6 +34,10 @@
 #define PTHREAD_BLOCKING_ON_SIGNAL(_pt)		    0
 #endif /* !CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
+#if CONFIG_PLAT_HYPERLIGHT
+void hyperlight_report_exit_code(int exit_code);
+#endif
+
 int pprocess_exit_status = PPROCESS_EXIT_STATUS_UNSET;
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
@@ -252,6 +256,7 @@ UK_LLSYSCALL_R_DEFINE(int, exit, int, status)
 
 #if CONFIG_PLAT_HYPERLIGHT
 	if (this_pthread->process->pid <= 2) {
+		hyperlight_report_exit_code(status & 0xff);
 		uk_pm_shutdown(UK_PM_SHUTDOWN_OP_SYSHALT);
 	}
 #endif
@@ -276,6 +281,7 @@ UK_LLSYSCALL_R_DEFINE(int, exit_group, int, status)
 
 #if CONFIG_PLAT_HYPERLIGHT
 	if (pprocess->pid <= 2) {
+		hyperlight_report_exit_code(status & 0xff);
 		uk_pm_shutdown(UK_PM_SHUTDOWN_OP_SYSHALT);
 	}
 #endif

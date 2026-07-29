@@ -28,7 +28,7 @@
 extern void hyperlight_dispatch_push_void_result(void);
 
 #ifdef CONFIG_HYPERLIGHT_HCALL
-static void hyperlight_report_exit(struct uk_term_ctx *ctx)
+void hyperlight_report_exit_code(int exit_code)
 {
 	char request[64];
 	__u8 response[64];
@@ -38,11 +38,11 @@ static void hyperlight_report_exit(struct uk_term_ctx *ctx)
 
 	request_len = snprintf(request, sizeof(request),
 			       "{\"name\":\"__hl_exit\",\"args\":{\"code\":%d}}",
-			       ctx->exit_code);
+			       exit_code);
 	if (unlikely(request_len < 0 ||
 		     (__sz)request_len >= sizeof(request))) {
 		uk_pr_warn("Unable to encode Hyperlight exit status %d\n",
-			   ctx->exit_code);
+			   exit_code);
 		return;
 	}
 
@@ -50,7 +50,12 @@ static void hyperlight_report_exit(struct uk_term_ctx *ctx)
 			      response, sizeof(response), &response_len);
 	if (unlikely(rc))
 		uk_pr_warn("Unable to report Hyperlight exit status %d: %d\n",
-			   ctx->exit_code, rc);
+			   exit_code, rc);
+}
+
+static void hyperlight_report_exit(struct uk_term_ctx *ctx)
+{
+	hyperlight_report_exit_code(ctx->exit_code);
 }
 
 /*
