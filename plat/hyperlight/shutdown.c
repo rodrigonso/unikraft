@@ -6,7 +6,6 @@
 
 #include <uk/pm.h>
 #include <uk/boot.h>
-#include <uk/boot/earlytab.h>
 #include <uk/init.h>
 #include <uk/print.h>
 #include <uk/plat/common/bootinfo.h>
@@ -120,5 +119,3 @@ void hyperlight_register_lcpu_pm_ops(void)
 	uk_lcpu_pm_ops_register(&hyperlight_lcpu_pm_ops);
 }
 #endif
-
-UK_BOOT_EARLYTAB_ENTRY(hyperlight_register_pm_ops, UK_PRIO_EARLIEST);
