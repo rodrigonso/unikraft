@@ -247,7 +247,7 @@ int hostfs_rpc_stat(const char *path, struct hostfs_stat *out)
 	int rc = rpc_exchange(n, NULL);
 	if (rc < 0)
 		RPC_RETURN(rc);
-	long long sz = 0, mode = 0777, uid = 0, gid = 0, nlink = 1;
+	long long sz = 0, mode = 0777, nlink = 1;
 	long long mtime_ns = 0, atime_ns = 0;
 	if (json_get_int(rpc_resp_buf, "size", &sz) < 0)
 		RPC_RETURN(-EIO);
@@ -255,8 +255,6 @@ int hostfs_rpc_stat(const char *path, struct hostfs_stat *out)
 	int isf = json_get_bool(rpc_resp_buf, "is_file");
 	int isl = json_get_bool(rpc_resp_buf, "is_symlink");
 	(void)json_get_int(rpc_resp_buf, "mode", &mode);
-	(void)json_get_int(rpc_resp_buf, "uid", &uid);
-	(void)json_get_int(rpc_resp_buf, "gid", &gid);
 	(void)json_get_int(rpc_resp_buf, "nlink", &nlink);
 	(void)json_get_int(rpc_resp_buf, "mtime_ns", &mtime_ns);
 	(void)json_get_int(rpc_resp_buf, "atime_ns", &atime_ns);
@@ -265,8 +263,11 @@ int hostfs_rpc_stat(const char *path, struct hostfs_stat *out)
 	out->is_file = (isf == 1);
 	out->is_symlink = (isl == 1);
 	out->mode = (uint32_t)mode;
-	out->uid = (uint32_t)uid;
-	out->gid = (uint32_t)gid;
+	/* A preopen is a guest capability. Present it as guest-owned and leave
+	 * enforcement of the host identity and permissions to the RPC handler.
+	 */
+	out->uid = 0;
+	out->gid = 0;
 	out->nlink = (uint64_t)nlink;
 	out->mtime_ns = (uint64_t)mtime_ns;
 	out->atime_ns = (uint64_t)atime_ns;
